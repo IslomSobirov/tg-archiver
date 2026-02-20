@@ -1,7 +1,10 @@
-.PHONY: build lint fmt vet clean
+.PHONY: build test lint fmt vet clean
 
 build:
 	go build -o tg-archiver .
+
+test:
+	go test ./...
 
 lint:
 	golangci-lint run ./...
