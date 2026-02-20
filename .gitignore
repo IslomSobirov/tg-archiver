@@ -1,0 +1,6 @@
+.claude
+*.docx
+.DS_Store
+tg-archiver
+archive/media
+archive/output.json
