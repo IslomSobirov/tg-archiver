@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -82,56 +85,101 @@ func mediaURL(m ChannelMessage) string {
 
 func downloadOne(ctx context.Context, client *http.Client, m ChannelMessage, mediaDir string) DownloadResult {
 	result := DownloadResult{MessageID: m.ID}
-
 	url := mediaURL(m)
-	ext := extensionForMedia(m)
-	filename := fmt.Sprintf("%s_%d.%s", m.MediaType, m.ID, ext)
-	localPath := filepath.Join(mediaDir, filename)
 
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		result.Error = fmt.Errorf("creating request: %w", err)
-		return result
-	}
+	retryDelays := []time.Duration{0, 2 * time.Second, 5 * time.Second}
+	for attempt, delay := range retryDelays {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				result.Error = ctx.Err()
+				return result
+			case <-time.After(delay):
+			}
+		}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		result.Error = fmt.Errorf("downloading: %w", err)
-		return result
-	}
-	defer func() { _ = resp.Body.Close() }()
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		if err != nil {
+			result.Error = fmt.Errorf("creating request: %w", err)
+			return result
+		}
 
-	if resp.StatusCode != http.StatusOK {
-		result.Error = fmt.Errorf("HTTP %d", resp.StatusCode)
-		return result
-	}
+		resp, err := client.Do(req)
+		if err != nil {
+			if attempt < len(retryDelays)-1 {
+				continue
+			}
+			result.Error = fmt.Errorf("downloading: %w", err)
+			return result
+		}
 
-	f, err := os.Create(localPath)
-	if err != nil {
-		result.Error = fmt.Errorf("creating file: %w", err)
-		return result
-	}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			_ = resp.Body.Close()
+			if attempt < len(retryDelays)-1 {
+				continue
+			}
+			result.Error = fmt.Errorf("HTTP 429 rate limited (retries exhausted)")
+			return result
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			result.Error = fmt.Errorf("HTTP %d", resp.StatusCode)
+			return result
+		}
 
-	if _, err := io.Copy(f, resp.Body); err != nil {
+		ext := extensionFromResponse(resp, m)
+		filename := fmt.Sprintf("%s_%d.%s", m.MediaType, m.ID, ext)
+		localPath := filepath.Join(mediaDir, filename)
+
+		f, err := os.Create(localPath)
+		if err != nil {
+			_ = resp.Body.Close()
+			result.Error = fmt.Errorf("creating file: %w", err)
+			return result
+		}
+
+		if _, err := io.Copy(f, resp.Body); err != nil {
+			_ = f.Close()
+			_ = resp.Body.Close()
+			_ = os.Remove(localPath)
+			if attempt < len(retryDelays)-1 {
+				continue
+			}
+			result.Error = fmt.Errorf("writing file: %w", err)
+			return result
+		}
 		_ = f.Close()
-		_ = os.Remove(localPath)
-		result.Error = fmt.Errorf("writing file: %w", err)
+		_ = resp.Body.Close()
+
+		result.LocalPath = filepath.Join("media", filename)
 		return result
 	}
-	_ = f.Close()
 
-	result.LocalPath = filepath.Join("media", filename)
 	return result
 }
 
-func extensionForMedia(m ChannelMessage) string {
+// extensionFromResponse picks a file extension from Content-Type or URL path,
+// falling back to a default based on media type.
+func extensionFromResponse(resp *http.Response, m ChannelMessage) string {
+	// Try Content-Type header first
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		exts, _ := mime.ExtensionsByType(ct)
+		if len(exts) > 0 {
+			return exts[0][1:] // strip leading dot
+		}
+	}
+
+	// Try URL file extension
+	if ext := path.Ext(resp.Request.URL.Path); ext != "" {
+		return ext[1:] // strip leading dot
+	}
+
+	// Fallback by media type
 	switch m.MediaType {
 	case "photo":
 		return "jpg"
 	case "video":
 		return "mp4"
-	case "document":
-		return "bin"
 	default:
 		return "bin"
 	}

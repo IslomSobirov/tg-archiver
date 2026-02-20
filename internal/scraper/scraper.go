@@ -45,9 +45,8 @@ func New(channel string, verbose bool, log Logger) *Scraper {
 	}
 }
 
-// FetchPage fetches a page of messages. If before > 0, fetches messages
-// older than that ID. Returns parsed messages and the lowest message ID
-// on the page (for pagination).
+// FetchPage fetches a page of messages with retry on transient errors.
+// If before > 0, fetches messages older than that ID.
 func (s *Scraper) FetchPage(ctx context.Context, before int) ([]ChannelMessage, error) {
 	url := fmt.Sprintf("https://t.me/s/%s", s.channel)
 	if before > 0 {
@@ -58,25 +57,53 @@ func (s *Scraper) FetchPage(ctx context.Context, before int) ([]ChannelMessage, 
 		s.log("  Fetching %s", url)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+	var body []byte
+	retryDelays := []time.Duration{0, 2 * time.Second, 5 * time.Second}
+	for attempt, delay := range retryDelays {
+		if delay > 0 {
+			s.log("  Retry %d/%d after %s...", attempt, len(retryDelays)-1, delay)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
 
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetching page: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		if err != nil {
+			return nil, fmt.Errorf("creating request: %w", err)
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d fetching channel page", resp.StatusCode)
-	}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			if attempt < len(retryDelays)-1 {
+				continue
+			}
+			return nil, fmt.Errorf("fetching page: %w", err)
+		}
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("reading response: %w", err)
+		b, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			if attempt < len(retryDelays)-1 {
+				continue
+			}
+			return nil, fmt.Errorf("HTTP 429 rate limited (retries exhausted)")
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("HTTP %d fetching channel page", resp.StatusCode)
+		}
+		if readErr != nil {
+			if attempt < len(retryDelays)-1 {
+				continue
+			}
+			return nil, fmt.Errorf("reading response: %w", readErr)
+		}
+
+		body = b
+		break
 	}
 
 	return parseMessages(string(body))
@@ -89,6 +116,7 @@ func (s *Scraper) FetchAll(ctx context.Context, from, to time.Time) ([]ChannelMe
 	toEnd := time.Date(to.Year(), to.Month(), to.Day(), 23, 59, 59, 0, time.UTC)
 
 	var allMessages []ChannelMessage
+	seen := make(map[int]bool)
 	before := 0
 	pageNum := 0
 
@@ -120,15 +148,30 @@ func (s *Scraper) FetchAll(ctx context.Context, from, to time.Time) ([]ChannelMe
 			}
 		}
 
-		// Filter by date range and collect
+		// Guard against infinite loop: if pagination didn't advance, stop
+		if before > 0 && oldestID >= before {
+			s.log("  Pagination stuck at ID %d, stopping", oldestID)
+			break
+		}
+
+		// Filter by date range and collect (dedup by ID)
 		reachedBefore := false
 		for _, m := range msgs {
+			if seen[m.ID] {
+				continue
+			}
+			seen[m.ID] = true
+
+			// Skip messages where date parsing failed
+			if m.Date.IsZero() {
+				continue
+			}
 			if m.Date.After(toEnd) {
-				continue // too new, skip
+				continue
 			}
 			if m.Date.Before(fromStart) {
 				reachedBefore = true
-				continue // too old
+				continue
 			}
 			allMessages = append(allMessages, m)
 		}
@@ -160,8 +203,9 @@ var (
 	// Extract datetime from <time datetime="...">
 	datetimeRe = regexp.MustCompile(`<time[^>]*datetime="([^"]+)"`)
 
-	// Extract message text
-	textRe = regexp.MustCompile(`(?s)<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>`)
+	// Extract message text — use a non-greedy match that stops at the closing div
+	// but avoids crossing into nested message blocks
+	textRe = regexp.MustCompile(`(?s)<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>\s*</div>`)
 
 	// Extract photo background image URL
 	photoRe = regexp.MustCompile(`background-image:url\('([^']+)'\)`)
@@ -171,6 +215,10 @@ var (
 
 	// Extract document link
 	docLinkRe = regexp.MustCompile(`<a class="tgme_widget_message_document_wrap"[^>]*href="([^"]+)"`)
+
+	// stripHTML helpers (pre-compiled to avoid recompilation per call)
+	brRe       = regexp.MustCompile(`<br\s*/?\s*>`)
+	htmlTagsRe = regexp.MustCompile(`<[^>]+>`)
 )
 
 func parseMessages(html string) ([]ChannelMessage, error) {
@@ -244,11 +292,8 @@ func parseMessages(html string) ([]ChannelMessage, error) {
 
 // stripHTML removes HTML tags and decodes common entities.
 func stripHTML(s string) string {
-	// Remove <br> and <br/> with newlines
-	s = regexp.MustCompile(`<br\s*/?\s*>`).ReplaceAllString(s, "\n")
-	// Remove all other tags
-	s = regexp.MustCompile(`<[^>]+>`).ReplaceAllString(s, "")
-	// Decode common entities
+	s = brRe.ReplaceAllString(s, "\n")
+	s = htmlTagsRe.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, "&amp;", "&")
 	s = strings.ReplaceAll(s, "&lt;", "<")
 	s = strings.ReplaceAll(s, "&gt;", ">")

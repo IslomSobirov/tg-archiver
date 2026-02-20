@@ -43,6 +43,7 @@ func NormalizeChannel(raw string) string {
 	s := raw
 	s = strings.TrimPrefix(s, "https://")
 	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "t.me/s/")
 	s = strings.TrimPrefix(s, "t.me/")
 	s = strings.TrimPrefix(s, "@")
 	s = strings.TrimRight(s, "/")
