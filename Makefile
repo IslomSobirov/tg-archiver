@@ -1,7 +1,10 @@
-.PHONY: build test lint fmt vet clean
+.PHONY: build install test lint fmt vet clean
 
 build:
 	go build -o tg-archiver .
+
+install:
+	go install .
 
 test:
 	go test ./...
