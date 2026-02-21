@@ -2,6 +2,10 @@
 
 A command-line tool that exports public Telegram channel content into structured JSON. It scrapes the channel's web preview (`t.me/s/`) — no bot token or admin access needed.
 
+## Demo
+
+![tg-archiver demo](demo.gif)
+
 ## Features
 
 - Export messages from any **public** Telegram channel
